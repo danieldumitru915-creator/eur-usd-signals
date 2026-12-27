@@ -1,7 +1,10 @@
 
 import os
+import time
 import logging
+import threading
 import requests
+
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from flask import Flask, request
@@ -12,18 +15,57 @@ TOKEN = os.environ["TELEGRAM_TOKEN"]
 API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
 app = Flask(__name__)
-
 BUCHAREST = ZoneInfo("Europe/Bucharest")
+
+stats = {
+    "win": 0,
+    "loss": 0,
+    "tie": 0
+}
+
+stats_lock = threading.Lock()
 
 
 def send_message(chat_id, text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
     response = requests.post(
         url,
         json={"chat_id": chat_id, "text": text},
         timeout=15
     )
-    logging.info("Telegram response: %s", response.status_code)
+
+    response.raise_for_status()
+
+
+def get_latest_candle():
+    url = "https://api.twelvedata.com/time_series"
+
+    params = {
+        "symbol": "EUR/USD",
+        "interval": "1min",
+        "outputsize": 5,
+        "timezone": "UTC",
+        "apikey": API_KEY
+    }
+
+    response = requests.get(url, params=params, timeout=20)
+    data = response.json()
+
+    if response.status_code != 200 or "values" not in data:
+        raise ValueError(
+            data.get("message", "Date indisponibile")
+        )
+
+    candle = data["values"][0]
+
+    candle_time = datetime.fromisoformat(
+        candle["datetime"]
+    ).replace(tzinfo=timezone.utc)
+
+    price = float(candle["close"])
+
+    return price, candle_time
 
 
 def ema(values, period):
@@ -42,8 +84,8 @@ def rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [max(change, 0) for change in changes]
-    losses = [max(-change, 0) for change in changes]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
     avg_gain = sum(gains[-period:]) / period
     avg_loss = sum(losses[-period:]) / period
@@ -70,76 +112,135 @@ def analyze():
     data = response.json()
 
     if response.status_code != 200 or "values" not in data:
-        message = data.get("message", "Datele nu sunt disponibile.")
-        return f"Nu pot analiza acum EUR/USD: {message}"
+        raise ValueError(
+            data.get("message", "Date indisponibile")
+        )
 
     candles = list(reversed(data["values"]))
 
     if len(candles) < 30:
-        return "Nu există suficiente date pentru analiză."
+        raise ValueError("Nu există suficiente date.")
 
-    try:
-        candle_time = datetime.fromisoformat(
-            candles[-1]["datetime"]
-        ).replace(tzinfo=timezone.utc)
+    candle_time = datetime.fromisoformat(
+        candles[-1]["datetime"]
+    ).replace(tzinfo=timezone.utc)
 
-    except (ValueError, KeyError):
-        return "Nu pot verifica ora ultimei lumânări. Semnal oprit."
+    now = datetime.now(timezone.utc)
+    age = (now - candle_time).total_seconds()
 
-    now_utc = datetime.now(timezone.utc)
-    now_local = now_utc.astimezone(BUCHAREST)
-    candle_local = candle_time.astimezone(BUCHAREST)
-
-    age_seconds = (now_utc - candle_time).total_seconds()
-
-    if age_seconds < -60:
-        return (
-            "ATENȚIE: Datele primite au o oră în viitor.\n"
-            "Nu emit niciun semnal.\n\n"
-            f"Ora România: {now_local:%Y-%m-%d %H:%M:%S}\n"
-            f"Ultima lumânare: {candle_local:%Y-%m-%d %H:%M:%S}"
+    if age < -60 or age > 180:
+        raise ValueError(
+            "Datele sunt prea vechi sau au o oră incorectă."
         )
 
-    if age_seconds > 300:
-        age_minutes = int(age_seconds // 60)
+    closes = [float(c["close"]) for c in candles]
 
-        return (
-            "DATE PREA VECHI – SEMNAL OPRIT.\n\n"
-            f"Ultima lumânare: {candle_local:%Y-%m-%d %H:%M:%S}\n"
-            f"Vechimea datelor: {age_minutes} minute\n"
-            f"Ora România: {now_local:%Y-%m-%d %H:%M:%S}\n\n"
-            "Așteaptă date actualizate înainte de o nouă analiză."
-        )
-
-    closes = [float(candle["close"]) for candle in candles]
-
-    fast_ema = ema(closes[-50:], 9)
-    slow_ema = ema(closes[-50:], 21)
+    fast = ema(closes[-50:], 9)
+    slow = ema(closes[-50:], 21)
     current_rsi = rsi(closes[-15:])
-    last_price = closes[-1]
+    price = closes[-1]
 
-    if fast_ema > slow_ema and 50 < current_rsi < 70:
-        signal = "CALL 🟢"
-    elif fast_ema < slow_ema and 30 < current_rsi < 50:
-        signal = "PUT 🔴"
+    if fast > slow and 50 < current_rsi < 70:
+        signal = "CALL"
+        emoji = "🟢"
+    elif fast < slow and 30 < current_rsi < 50:
+        signal = "PUT"
+        emoji = "🔴"
     else:
-        signal = "WAIT 🟡"
+        signal = "WAIT"
+        emoji = "🟡"
 
-    age_minutes = max(0, int(age_seconds // 60))
+    local_now = datetime.now(timezone.utc).astimezone(BUCHAREST)
+    local_candle = candle_time.astimezone(BUCHAREST)
 
-    return (
+    message = (
         "EUR/USD – ANALIZĂ DEMO\n\n"
-        f"Semnal: {signal}\n"
-        f"Preț: {last_price:.5f}\n"
+        f"Semnal: {signal} {emoji}\n"
+        f"Preț: {price:.5f}\n"
         f"RSI (14): {current_rsi:.2f}\n"
-        f"EMA 9: {fast_ema:.5f}\n"
-        f"EMA 21: {slow_ema:.5f}\n\n"
-        f"Ora România: {now_local:%Y-%m-%d %H:%M:%S}\n"
-        f"Ultima lumânare: {candle_local:%Y-%m-%d %H:%M:%S}\n"
-        f"Vechimea datelor: {age_minutes} minute\n\n"
+        f"EMA 9: {fast:.5f}\n"
+        f"EMA 21: {slow:.5f}\n\n"
+        f"Ora România: {local_now:%Y-%m-%d %H:%M:%S}\n"
+        f"Ultima lumânare: {local_candle:%Y-%m-%d %H:%M:%S}\n"
+        f"Vechimea datelor: {int(age // 60)} minute\n\n"
         "Expirare de test: 1 minut.\n"
         "Semnal experimental, fără garanția rezultatului."
     )
+
+    return signal, price, candle_time, message
+
+
+def check_result(chat_id, signal, entry_price, entry_time):
+    time.sleep(65)
+
+    try:
+        result_data = None
+
+        for attempt in range(5):
+            price, candle_time = get_latest_candle()
+
+            now = datetime.now(timezone.utc)
+            age = (now - candle_time).total_seconds()
+
+            if age < -60 or age > 180:
+                time.sleep(10)
+                continue
+
+            if candle_time > entry_time:
+                result_data = (price, candle_time)
+                break
+
+            time.sleep(10)
+
+        if result_data is None:
+            send_message(
+                chat_id,
+                "REZULTAT INDISPONIBIL.\n"
+                "Nu am primit o lumânare nouă și validă."
+            )
+            return
+
+        final_price, final_time = result_data
+
+        if final_price == entry_price:
+            result = "EGALITATE ⚪"
+            category = "tie"
+
+        elif signal == "CALL" and final_price > entry_price:
+            result = "CÂȘTIGĂTOR 🟢"
+            category = "win"
+
+        elif signal == "PUT" and final_price < entry_price:
+            result = "CÂȘTIGĂTOR 🟢"
+            category = "win"
+
+        else:
+            result = "PIERZĂTOR 🔴"
+            category = "loss"
+
+        with stats_lock:
+            stats[category] += 1
+
+        local_time = final_time.astimezone(BUCHAREST)
+
+        send_message(
+            chat_id,
+            "REZULTAT SEMNAL EUR/USD\n\n"
+            f"Semnal: {signal}\n"
+            f"Preț intrare: {entry_price:.5f}\n"
+            f"Preț după expirare: {final_price:.5f}\n"
+            f"Rezultat: {result}\n"
+            f"Ora verificării: {local_time:%H:%M:%S}\n\n"
+            "Rezultat demo, calculat după prețul EUR/USD."
+        )
+
+    except Exception:
+        logging.exception("Eroare la verificarea rezultatului")
+        send_message(
+            chat_id,
+            "REZULTAT INDISPONIBIL.\n"
+            "Nu am putut verifica datele EUR/USD."
+        )
 
 
 @app.route("/", methods=["GET"])
@@ -161,31 +262,64 @@ def telegram():
     if text == "/start":
         send_message(
             chat_id,
-            "Salut! EUR USD Signals este pornit. "
-            "Scrie /signal pentru analiza EUR/USD."
+            "EUR USD Signals este pornit.\n"
+            "Comenzi:\n"
+            "/signal - analiză EUR/USD\n"
+            "/stats - statistica rezultatelor"
         )
 
     elif text == "/test":
+        send_message(chat_id, "Test reusit! Botul este conectat.")
+
+    elif text == "/stats":
+        with stats_lock:
+            wins = stats["win"]
+            losses = stats["loss"]
+            ties = stats["tie"]
+
+        total = wins + losses
+        rate = (wins / total * 100) if total else 0
+
         send_message(
             chat_id,
-            "Test reusit! Botul Telegram este conectat."
+            "STATISTICĂ DEMO\n\n"
+            f"Câștigătoare: {wins}\n"
+            f"Pierzătoare: {losses}\n"
+            f"Egalități: {ties}\n"
+            f"Rată de câștig: {rate:.1f}%\n\n"
+            "Statistica se resetează dacă serverul repornește."
         )
 
     elif text.startswith("/signal"):
-        send_message(
-            chat_id,
-            "Verific datele EUR/USD. Te rog asteapta..."
-        )
+        send_message(chat_id, "Verific datele EUR/USD...")
 
         try:
-            result = analyze()
+            signal, price, candle_time, result = analyze()
             send_message(chat_id, result)
 
+            if signal in ("CALL", "PUT"):
+                threading.Thread(
+                    target=check_result,
+                    args=(chat_id, signal, price, candle_time),
+                    daemon=True
+                ).start()
+
+                send_message(
+                    chat_id,
+                    "Am înregistrat semnalul. "
+                    "Voi verifica rezultatul după expirare."
+                )
+            else:
+                send_message(
+                    chat_id,
+                    "Semnal WAIT: nu încep verificarea câștigului."
+                )
+
         except Exception:
-            logging.exception("Eroare la analiza EUR/USD")
+            logging.exception("Eroare analiză")
             send_message(
                 chat_id,
-                "Analiza nu a reusit. Verifica Logs in Render."
+                "Analiza nu a reușit. Verifică Logs în Render."
             )
 
     return "OK", 200
