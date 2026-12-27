@@ -1,18 +1,91 @@
 import os
+import logging
 import requests
 from flask import Flask, request
 
+logging.basicConfig(level=logging.INFO)
+
 TOKEN = os.environ["TELEGRAM_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
 app = Flask(__name__)
 
-def send_message(text):
+def send_message(chat_id, text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    requests.post(url, json={
-        "chat_id": CHAT_ID,
-        "text": text
-    }, timeout=15)
+    response = requests.post(
+        url,
+        json={"chat_id": chat_id, "text": text},
+        timeout=15
+    )
+    logging.info("Telegram response: %s", response.status_code)
+
+def ema(values, period):
+    result = values[0]
+    multiplier = 2 / (period + 1)
+    for value in values[1:]:
+        result = (value - result) * multiplier + result
+    return result
+
+def rsi(values, period=14):
+    changes = [values[i] - values[i-1] for i in range(1, len(values))]
+    gains = [max(change, 0) for change in changes]
+    losses = [max(-change, 0) for change in changes]
+
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
+
+    if avg_loss == 0:
+        return 100
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
+
+def analyze():
+    url = "https://api.twelvedata.com/time_series"
+    params = {
+        "symbol": "EUR/USD",
+        "interval": "1min",
+        "outputsize": 100,
+        "apikey": API_KEY
+    }
+
+    response = requests.get(url, params=params, timeout=20)
+    data = response.json()
+
+    if response.status_code != 200 or "values" not in data:
+        message = data.get("message", "Datele nu sunt disponibile.")
+        return f"Nu pot analiza acum EUR/USD: {message}"
+
+    candles = list(reversed(data["values"]))
+    closes = [float(candle["close"]) for candle in candles]
+
+    if len(closes) < 30:
+        return "Nu există suficiente date pentru analiză."
+
+    fast_ema = ema(closes[-50:], 9)
+    slow_ema = ema(closes[-50:], 21)
+    current_rsi = rsi(closes[-15:])
+    last_price = closes[-1]
+
+    if fast_ema > slow_ema and 50 < current_rsi < 70:
+        signal = "CALL 🟢"
+    elif fast_ema < slow_ema and 30 < current_rsi < 50:
+        signal = "PUT 🔴"
+    else:
+        signal = "WAIT 🟡"
+
+    candle_time = candles[-1]["datetime"]
+
+    return (
+        "EUR/USD – ANALIZĂ DEMO\n\n"
+        f"Semnal: {signal}\n"
+        f"Preț: {last_price:.5f}\n"
+        f"RSI (14): {current_rsi:.2f}\n"
+        f"EMA 9: {fast_ema:.5f}\n"
+        f"EMA 21: {slow_ema:.5f}\n"
+        f"Ultima lumânare: {candle_time}\n\n"
+        "Expirare de test: 1 minut.\n"
+        "Semnal experimental, fără garanția rezultatului."
+    )
 
 @app.route("/", methods=["GET"])
 def home():
@@ -20,15 +93,39 @@ def home():
 
 @app.route("/telegram", methods=["POST"])
 def telegram():
-    data = request.json or {}
-    message = data.get("message", {})
-    text = message.get("text", "")
+    data = request.get_json(silent=True) or {}
+    message = data.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    text = message.get("text", "").strip()
+
+    if not chat_id:
+        return "OK", 200
 
     if text == "/start":
-        send_message("Salut! EUR USD Signals este pornit. Scrie /test pentru verificare.")
+        send_message(
+            chat_id,
+            "Salut! EUR USD Signals este pornit. "
+            "Scrie /signal pentru analiza EUR/USD."
+        )
     elif text == "/test":
-        send_message("Test reusit! Botul Telegram este conectat.")
-    return "OK"
+        send_message(chat_id, "Test reusit! Botul Telegram este conectat.")
+    elif text.startswith("/signal"):
+        send_message(chat_id, "Analizez EUR/USD. Te rog asteapta...")
+        try:
+            result = analyze()
+            send_message(chat_id, result)
+        except Exception:
+            logging.exception("Eroare la analiza EUR/USD")
+            send_message(
+                chat_id,
+                "Analiza nu a reusit. Verifica Logs in Render."
+            )
+
+    return "OK", 200
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 8080))
+    )
